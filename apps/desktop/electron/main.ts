@@ -314,6 +314,7 @@ import {
 import { fetchMarketplaceThemes, searchMarketplaceThemes } from './vscode-marketplace'
 import { createWakeIndicatorWindowController } from './wake-indicator-window'
 import { readWindowBelow } from './window-below'
+import { closeActionForResponse, shouldPromptForWindowClose, shouldSuppressWindowClose } from './window-close-policy'
 import { installWindowRendererLifecycle } from './window-renderer-lifecycle'
 import { createWindowRevealController } from './window-reveal'
 import {
@@ -2965,6 +2966,12 @@ let updateInFlight = false
 // set, window-all-closed calls app.quit() on every platform so the process
 // actually dies and the hand-off script can proceed immediately.
 let isQuittingForHandoff = false
+
+// Set once a REAL application quit is under way (before-quit), so the main
+// window's close handler stops offering "minimize instead" and the app can
+// actually exit. `closePromptOpen` keeps a single dialog on screen at a time.
+let nativeQuitInProgress = false
+let closePromptOpen = false
 
 // Quit-guard latches: one while the confirmation is on screen (a second
 // Cmd-Q must not stack dialogs), one after the user has said "quit anyway"
@@ -11910,7 +11917,64 @@ function createWindow() {
   bindGeometryPersistence(mainWindow, schedulePersistWindowState)
   mainWindow.on('maximize', schedulePersistWindowState)
   mainWindow.on('unmaximize', schedulePersistWindowState)
-  mainWindow.on('close', () => schedulePersistWindowState.flush())
+  mainWindow.on('close', event => {
+    schedulePersistWindowState.flush()
+
+    const closeState = {
+      handoffInProgress: isQuittingForHandoff,
+      platform: process.platform,
+      promptOpen: closePromptOpen,
+      quitInProgress: nativeQuitInProgress
+    }
+
+    // A second click while the dialog is up must not destroy the window out
+    // from under it — block the close without stacking another dialog.
+    if (shouldSuppressWindowClose(closeState)) {
+      event.preventDefault()
+
+      return
+    }
+
+    if (!shouldPromptForWindowClose(closeState)) {
+      return
+    }
+
+    // Closing the window kills the process, and with it the SSH tunnel and the
+    // pooled remote backend. Offer to minimize so the next activation is free.
+    event.preventDefault()
+    closePromptOpen = true
+
+    void dialog
+      .showMessageBox(createdMainWindow, {
+        buttons: ['Réduire', 'Quitter Hermes', 'Annuler'],
+        cancelId: 2,
+        defaultId: 0,
+        detail: 'Réduire Hermes pour conserver la connexion prête, ou quitter et se reconnecter au prochain démarrage.',
+        message: 'Garder Hermes actif ?',
+        noLink: true,
+        title: 'Garder Hermes actif ?',
+        type: 'question'
+      })
+      .then(({ response }) => {
+        const action = closeActionForResponse(response)
+
+        if (action === 'minimize') {
+          if (!createdMainWindow.isDestroyed()) {
+            createdMainWindow.minimize()
+          }
+        } else if (action === 'quit') {
+          app.quit()
+        }
+      })
+      .catch(error => {
+        // A dialog that cannot be shown must never trap the user in the app.
+        rememberLog(`[window] close prompt failed, quitting: ${error?.message || error}`)
+        app.quit()
+      })
+      .finally(() => {
+        closePromptOpen = false
+      })
+  })
 
   // the closed wrapper remains truthy, so clear only the window this callback owns.
   mainWindow.on('closed', () => {
@@ -14946,6 +15010,11 @@ app.on('before-quit', event => {
   if (heldQuitForActiveWork(event)) {
     return
   }
+
+  // From here the quit is real: the window closes that follow are app.quit()'s
+  // doing, not the user clicking the close button, so the keep-running prompt
+  // must not re-arm and loop the quit.
+  nativeQuitInProgress = true
 
   if (!backendQuitTeardownDone) {
     event.preventDefault()
